@@ -22,7 +22,7 @@ internal static class Program
             if (action is null && !json)
             {
                 var current = installer.Check();
-                Console.WriteLine($"Aniimo Client Tweaks 0.5.0: {current.State} ({current.Variant ?? "unknown"})");
+                Console.WriteLine($"Aniimo Client Tweaks 0.6.0: {current.State} ({current.Variant ?? "unknown"})");
                 Console.WriteLine("Game folder: " + game);
                 Console.Write("[1] Install  [2] Uninstall  [3] Check  [Enter] Quit: ");
                 action = Console.ReadLine() switch { "1" => "install", "2" => "uninstall", "3" => "check", _ => null };
