@@ -30,6 +30,7 @@ _spec.loader.exec_module(camera_module)
 sys.path.insert(0, str(MOD / "app"))
 import cutscene_visual_persistence_probe as probe  # noqa: E402
 import speedstam_patch as speedmod  # noqa: E402
+import skillspam_patch as skillmod  # noqa: E402
 from bytecode_edit import Chunk  # noqa: E402
 from luajit_compile import compile_source  # noqa: E402
 
@@ -125,6 +126,30 @@ def check_speedstam_fidelity(source_root, originals):
               "exact; all upvalue layouts identical")
 
 
+def check_skillspam_fidelity(source_root, originals):
+    """Prove the AbilityComponent cast gates recompile to their shipped methods.
+
+    AbilityComponent is large and its decompiled text is partially lossy; the
+    skillspam patch recompiles only the two cast gates, so the fidelity bar is
+    exact recompilation of those methods plus an identical upvalue layout for
+    every prototype (donors are raw-swapped from the shipped chunk).
+    """
+    entry = skillmod.ENTRY
+    path = source_root / entry
+    compiled = Chunk(compile_source(path.read_text(encoding="utf-8"),
+                                    "@" + path.as_posix(), XLUA))
+    shipped = Chunk(originals[entry])
+    assert len(compiled.functions) == len(shipped.functions), (entry, "prototype count")
+    uv_bad = [i for i, (a, b) in enumerate(zip(compiled.functions, shipped.functions))
+              if sorted(a.uv) != sorted(b.uv)]
+    assert not uv_bad, f"decompiled {entry} upvalue layout differs at prototypes {uv_bad[:20]}"
+    for name in skillmod.EDITED:
+        assert compiled.named(name)[2].encode() == shipped.named(name)[2].encode(), \
+            f"decompiled {entry} {name} is not faithful"
+        print("skillspam fidelity ok", entry.rsplit("/", 1)[-1], name,
+              "exact; all upvalue layouts identical")
+
+
 def main():
     base = ROOT / "Aniimo_Data/StreamingAssets/cvs/res/lua"
     other = ROOT / "Aniimo_Data/cvs/res/lua"
@@ -137,8 +162,10 @@ def main():
     with zipfile.ZipFile(io.BytesIO(stock_archive)) as package:
         originals = {entry: package.read(entry) for entry in probe.ENTRIES}
         speed_originals = {entry: package.read(entry) for entry in speedmod.ENTRIES}
+        skill_originals = {entry: package.read(entry) for entry in skillmod.ENTRIES}
     check_fidelity(source_root, originals)
     check_speedstam_fidelity(source_root, speed_originals)
+    check_skillspam_fidelity(source_root, skill_originals)
 
     camera_archive, camera_index, detail = camera_module.transform(stock_archive, stock_index)
     assert detail["state"] == "original" and detail["build"] == build and camera_archive != stock_archive, detail
@@ -148,60 +175,88 @@ def main():
     print("build", build, "stock", sha(stock_archive), sha(stock_index))
     print("camera", sha(camera_archive), sha(camera_index))
 
-    for flavor, (archive, index) in {f"stock-{build}": (stock_archive, stock_index),
-                                     f"camera-{build}": (camera_archive, camera_index)}.items():
-        changed_archive, changed_index, detail = probe.transform(archive, index, source_root, XLUA)
-        assert detail["state"] == "patched" and detail["build"] == build, detail
-        again = probe.transform(changed_archive, changed_index, source_root, XLUA)
-        assert again[2]["state"] == "equal" and again[0] == changed_archive, "not idempotent"
-        speed_archive, speed_index, speed_detail = speedmod.transform(changed_archive, changed_index,
+    FEATURES = {"speedstam": speedmod, "skillspam": skillmod}
+    COMBOS = [("", ()), ("-speedstam", ("speedstam",)), ("-skillspam", ("skillspam",)),
+              ("-full", ("speedstam", "skillspam"))]
+    for bname, (base_archive, base_index) in {
+            "stock": (stock_archive, stock_index),
+            "camera": (camera_archive, camera_index)}.items():
+        for suffix, combo in COMBOS:
+            flavor = f"{bname}-{build}{suffix}"
+            changed_archive, changed_index, detail = probe.transform(base_archive, base_index,
                                                                      source_root, XLUA)
-        assert speed_detail["state"] == "patched" and speed_detail["build"] == build, speed_detail
-        speed_again = speedmod.transform(speed_archive, speed_index, source_root, XLUA)
-        assert speed_again[2]["state"] == "equal" and speed_again[0] == speed_archive, "speedstam not idempotent"
-        with zipfile.ZipFile(io.BytesIO(archive)) as original, zipfile.ZipFile(io.BytesIO(speed_archive)) as changed:
-            assert original.namelist() == changed.namelist()
-            assert original.testzip() is None and changed.testzip() is None
-            for info in original.infolist():
-                assert info.header_offset == changed.getinfo(info.filename).header_offset
-                assert info.file_size == changed.getinfo(info.filename).file_size
-                if info.filename not in probe.ENTRIES and info.filename not in speedmod.ENTRIES:
-                    assert original.read(info.filename) == changed.read(info.filename)
-            old_base, new_base = Chunk(original.read(probe.BASE_ENTRY)), Chunk(changed.read(probe.BASE_ENTRY))
-            old_pets, new_pets = Chunk(original.read(probe.PETS_ENTRY)), Chunk(changed.read(probe.PETS_ENTRY))
-            assert old_base.named("openPhotoPanel")[2].raw == new_base.named("openPhotoPanel")[2].raw
-            assert old_pets.named("requestSwitchToPlayer")[2].raw == new_pets.named("requestSwitchToPlayer")[2].raw
-            assert len(old_base.functions) == len(new_base.functions)
-            assert len(old_pets.functions) == len(new_pets.functions)
-            binding = new_base.named("bindBtnPhotoEvents")[2].keys
-            assert "Hud/SwitchPet" in binding and "Hud/Snapshot" in binding and "Hud/QuickPhoto" not in binding
-            for name in probe.base_methods(new_base):
-                keys = [k for k in new_base.named(name)[2].keys if isinstance(k, str)]
-                assert not any(k.startswith("RPC_") or k in probe.FORBIDDEN for k in keys), (name, keys)
-            for name in probe.PETS_METHODS:
-                if name == "requestSwitchToPet":
-                    continue  # the original method body legitimately sends the normal RPC
-                keys = [k for k in new_pets.named(name)[2].keys if isinstance(k, str)]
-                added = set(keys) - {k for k in old_pets.named(name)[2].keys if isinstance(k, str)}
-                assert not any(k.startswith("RPC_") or k in probe.FORBIDDEN for k in added), (name, added)
-            old_stam = Chunk(original.read(speedmod.STAMINA_ENTRY))
-            new_stam = Chunk(changed.read(speedmod.STAMINA_ENTRY))
-            old_attr = Chunk(original.read(speedmod.ATTRIBUTE_ENTRY))
-            new_attr = Chunk(changed.read(speedmod.ATTRIBUTE_ENTRY))
-            new_cost = new_stam.named("costStamina")[2]
-            assert speedmod.STAMINA_MARKER.encode() in new_cost.raw
-            new_speed = new_attr.named("getRawSpeed")[2]
-            assert all(marker in new_speed.keys for marker in speedmod.ATTRIBUTE_MARKERS)
-            assert len(old_stam.functions) == len(new_stam.functions)
-            assert len(old_attr.functions) == len(new_attr.functions)
-            for method in (new_cost, new_speed):
-                keys = [k for k in method.keys if isinstance(k, str)]
-                assert not any(k.startswith("RPC_") or k in probe.FORBIDDEN for k in keys), keys
-        for ext, before, after in (("xdf", archive, speed_archive), ("xdt", index, speed_index)):
-            patch, count = make_patch(before, after)
-            path = OUT / f"{flavor}.{ext}.apd"
-            path.write_bytes(patch)
-            print(path.name, "bytes", len(patch), "spans", count, "before", sha(before), "after", sha(after))
+            assert detail["state"] == "patched" and detail["build"] == build, detail
+            again = probe.transform(changed_archive, changed_index, source_root, XLUA)
+            assert again[2]["state"] == "equal" and again[0] == changed_archive, "not idempotent"
+            applied = set(probe.ENTRIES)
+            for feature in combo:
+                module = FEATURES[feature]
+                feat_archive, feat_index, feat_detail = module.transform(
+                    changed_archive, changed_index, source_root, XLUA)
+                assert feat_detail["state"] == "patched" and feat_detail["build"] == build, feat_detail
+                feat_again = module.transform(feat_archive, feat_index, source_root, XLUA)
+                assert feat_again[2]["state"] == "equal" and feat_again[0] == feat_archive, \
+                    feature + " not idempotent"
+                changed_archive, changed_index = feat_archive, feat_index
+                applied.update(module.ENTRIES)
+            with zipfile.ZipFile(io.BytesIO(base_archive)) as original, \
+                    zipfile.ZipFile(io.BytesIO(changed_archive)) as changed:
+                assert original.namelist() == changed.namelist()
+                assert original.testzip() is None and changed.testzip() is None
+                for info in original.infolist():
+                    assert info.header_offset == changed.getinfo(info.filename).header_offset
+                    assert info.file_size == changed.getinfo(info.filename).file_size
+                    if info.filename not in applied:
+                        assert original.read(info.filename) == changed.read(info.filename)
+                old_base, new_base = Chunk(original.read(probe.BASE_ENTRY)), Chunk(changed.read(probe.BASE_ENTRY))
+                old_pets, new_pets = Chunk(original.read(probe.PETS_ENTRY)), Chunk(changed.read(probe.PETS_ENTRY))
+                assert old_base.named("openPhotoPanel")[2].raw == new_base.named("openPhotoPanel")[2].raw
+                assert old_pets.named("requestSwitchToPlayer")[2].raw == new_pets.named("requestSwitchToPlayer")[2].raw
+                assert len(old_base.functions) == len(new_base.functions)
+                assert len(old_pets.functions) == len(new_pets.functions)
+                binding = new_base.named("bindBtnPhotoEvents")[2].keys
+                assert "Hud/SwitchPet" in binding and "Hud/Snapshot" in binding and "Hud/QuickPhoto" not in binding
+                for name in probe.base_methods(new_base):
+                    keys = [k for k in new_base.named(name)[2].keys if isinstance(k, str)]
+                    assert not any(k.startswith("RPC_") or k in probe.FORBIDDEN for k in keys), (name, keys)
+                for name in probe.PETS_METHODS:
+                    if name == "requestSwitchToPet":
+                        continue  # the original method body legitimately sends the normal RPC
+                    keys = [k for k in new_pets.named(name)[2].keys if isinstance(k, str)]
+                    added = set(keys) - {k for k in old_pets.named(name)[2].keys if isinstance(k, str)}
+                    assert not any(k.startswith("RPC_") or k in probe.FORBIDDEN for k in added), (name, added)
+                if "speedstam" in combo:
+                    old_stam = Chunk(original.read(speedmod.STAMINA_ENTRY))
+                    new_stam = Chunk(changed.read(speedmod.STAMINA_ENTRY))
+                    old_attr = Chunk(original.read(speedmod.ATTRIBUTE_ENTRY))
+                    new_attr = Chunk(changed.read(speedmod.ATTRIBUTE_ENTRY))
+                    new_cost = new_stam.named("costStamina")[2]
+                    assert speedmod.STAMINA_MARKER.encode() in new_cost.raw
+                    new_speed = new_attr.named("getRawSpeed")[2]
+                    assert all(marker in new_speed.keys for marker in speedmod.ATTRIBUTE_MARKERS)
+                    assert len(old_stam.functions) == len(new_stam.functions)
+                    assert len(old_attr.functions) == len(new_attr.functions)
+                    for method in (new_cost, new_speed):
+                        keys = [k for k in method.keys if isinstance(k, str)]
+                        assert not any(k.startswith("RPC_") or k in probe.FORBIDDEN for k in keys), keys
+                if "skillspam" in combo:
+                    old_abil = Chunk(original.read(skillmod.ENTRY))
+                    new_abil = Chunk(changed.read(skillmod.ENTRY))
+                    new_cd = new_abil.named("checkAbilityCd")[2]
+                    new_cost_gate = new_abil.named("checkAbilityCost")[2]
+                    assert skillmod.NOCD_MARKER.encode() in new_cd.raw
+                    assert skillmod.NOCOST_MARKER.encode() in new_cost_gate.raw
+                    assert len(old_abil.functions) == len(new_abil.functions)
+                    for method in (new_cd, new_cost_gate):
+                        keys = [k for k in method.keys if isinstance(k, str)]
+                        assert not any(k.startswith("RPC_") or k in probe.FORBIDDEN for k in keys), keys
+            for ext, before, after in (("xdf", base_archive, changed_archive),
+                                       ("xdt", base_index, changed_index)):
+                patch, count = make_patch(before, after)
+                path = OUT / f"{flavor}.{ext}.apd"
+                path.write_bytes(patch)
+                print(path.name, "bytes", len(patch), "spans", count,
+                      "before", sha(before), "after", sha(after))
 
 
 if __name__ == "__main__":

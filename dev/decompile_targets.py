@@ -22,6 +22,7 @@ ENTRIES = (
     "xfs/luascripts/Entities/SpaceEntities/PlayerComponent/ClientPetsComponent.lua",
     "xfs/luascripts/Entities/SpaceEntities/CommonComponent/ClientStaminaComponent.lua",
     "xfs/luascripts/Common/Ability/Attribute/ActorCombatAttribute.lua",
+    "xfs/luascripts/Common/Components/AbilityComponent.lua",
 )
 
 

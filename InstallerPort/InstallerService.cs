@@ -133,18 +133,20 @@ public sealed class InstallerService
         if (files.Count == 0) throw new InvalidDataException("No Aniimo Lua resources were found.");
         return files;
     }
-    (PatchVariant Variant, List<(string Relative, byte[] Before, byte[] After)> Changes) Plan()
+    List<PatchVariant> Compatible(List<(string Relative, string Ext, byte[] Bytes)> inputs) =>
+        variants.Where(v => inputs.All(f => Hash(f.Bytes) == PatchCodec.Hashes(Patch(v, f.Ext)).Before)).ToList();
+    public IReadOnlyList<string> CompatibleVariants() => Compatible(Inputs()).Select(v => v.Name).ToList();
+    (PatchVariant Variant, List<(string Relative, byte[] Before, byte[] After)> Changes) Plan(string? name = null)
     {
         var inputs = Inputs();
-        foreach (var v in variants)
-        {
-            if (inputs.All(f => Hash(f.Bytes) == PatchCodec.Hashes(Patch(v, f.Ext)).Before))
-            {
-                var changes = inputs.Select(f => (f.Relative, Before: f.Bytes, After: PatchCodec.Apply(f.Bytes, Patch(v, f.Ext)))).ToList();
-                return (v, changes);
-            }
-        }
-        throw new InvalidDataException("Unsupported game build, mixed resource copies, or another mod has changed the Lua archives. No files changed.");
+        var compatible = Compatible(inputs);
+        var v = name is null ? compatible.FirstOrDefault()
+            : compatible.SingleOrDefault(x => x.Name == name)
+                ?? throw new InvalidDataException("Variant '" + name + "' is not compatible with this game build or resource state. No files changed.");
+        if (v is null)
+            throw new InvalidDataException("Unsupported game build, mixed resource copies, or another mod has changed the Lua archives. No files changed.");
+        var changes = inputs.Select(f => (f.Relative, Before: f.Bytes, After: PatchCodec.Apply(f.Bytes, Patch(v, f.Ext)))).ToList();
+        return (v, changes);
     }
     PatchVariant? CleanVariant(List<(string Relative, string Ext, byte[] Bytes)> inputs) =>
         variants.FirstOrDefault(v => inputs.All(f => Hash(f.Bytes) == PatchCodec.Hashes(Patch(v, f.Ext)).Before));
@@ -238,7 +240,7 @@ public sealed class InstallerService
         Save(new(Version, v.Name, "installed", records, legacy, Hash(manifestBytes)));
         return Check();
     }
-    public InstallStatus Install()
+    public InstallStatus Install(string? variantName = null)
     {
         using var gate = MutationLock();
         EnsureClosed();
@@ -247,7 +249,7 @@ public sealed class InstallerService
         if (state.State == "superseded") { ArchiveSuperseded(); state = Check(); }
         if (state.State == "external_install") return AdoptLegacy(state);
         if (state.State != "compatible") throw new InvalidDataException("Install refused: " + state.State);
-        var (variant, changes) = Plan();
+        var (variant, changes) = Plan(variantName);
         long needed = checked(changes.Sum(c => (long)c.Before.Length * 2 + c.After.Length)) + 32L * 1024 * 1024;
         if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace < needed)
             throw new IOException("Not enough free space for verified backups and temporary files.");

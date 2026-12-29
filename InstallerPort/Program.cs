@@ -12,6 +12,8 @@ internal static class Program
             string? action = args.FirstOrDefault(x => x is "check" or "install" or "uninstall");
             int pathIndex = Array.IndexOf(args, "--game-dir");
             string? game = pathIndex >= 0 && pathIndex + 1 < args.Length ? args[pathIndex + 1] : Discover();
+            int variantIndex = Array.IndexOf(args, "--variant");
+            string? variantArg = variantIndex >= 0 && variantIndex + 1 < args.Length ? args[variantIndex + 1] : null;
             if (game is null && !json)
             {
                 Console.Write("Aniimo game folder (containing Aniimo.exe): ");
@@ -22,17 +24,28 @@ internal static class Program
             if (action is null && !json)
             {
                 var current = installer.Check();
-                Console.WriteLine($"Aniimo Client Tweaks 0.6.0: {current.State} ({current.Variant ?? "unknown"})");
+                Console.WriteLine($"Aniimo Client Tweaks 0.7.0: {current.State} ({current.Variant ?? "unknown"})");
                 Console.WriteLine("Game folder: " + game);
                 Console.Write("[1] Install  [2] Uninstall  [3] Check  [Enter] Quit: ");
                 action = Console.ReadLine() switch { "1" => "install", "2" => "uninstall", "3" => "check", _ => null };
                 if (action is null) return 0;
+                if (action == "install" && variantArg is null)
+                {
+                    var compatible = installer.CompatibleVariants();
+                    if (compatible.Count > 1)
+                    {
+                        Console.WriteLine("Compatible variants: " + string.Join(", ", compatible));
+                        Console.Write("Variant (Enter = " + compatible[0] + "): ");
+                        string? pick = Console.ReadLine()?.Trim();
+                        variantArg = string.IsNullOrEmpty(pick) ? compatible[0] : pick;
+                    }
+                }
             }
             if (action is null) throw new ArgumentException("Specify check, install, or uninstall.");
             var result = action switch
             {
                 "check" => installer.Check(),
-                "install" => installer.Install(),
+                "install" => installer.Install(variantArg),
                 "uninstall" => installer.Uninstall(),
                 _ => throw new ArgumentException("Unknown action.")
             };

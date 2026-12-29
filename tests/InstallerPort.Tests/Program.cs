@@ -102,7 +102,7 @@ var game = Environment.GetEnvironmentVariable("ANIIMO_GAME_DIR")
 if (!File.Exists(Path.Combine(game, "Aniimo.exe")))
     throw new DirectoryNotFoundException("Set ANIIMO_GAME_DIR to the Aniimo game folder.");
 var variants = PatchCatalog.Load();
-Equal(8, variants.Count, "embedded variants cover all supported builds");
+Equal(14, variants.Count, "embedded variants cover all supported builds and feature combinations");
 foreach (var variant in variants.Where(v => v.Name is "camera" or "stock"))
 {
     string stateName = variant.Name == "camera" ? ".aniimo-client-tweaks-cutscene-visual-persistence-probe" : ".aniimo-camera-axis-fix";
@@ -167,8 +167,8 @@ var builds = new Dictionary<int, string[]>
         "8E314800561CA7BDFA918B31C5B6CFD941EFF92C868B482FBB49A712F83D2892", "D574F938DD7E6FB93633EB2CDE1C41E19357E0E45256F80FE65E44B25F1C4745",
         "498FBB3A4B08D3FBB126EECEF49E781BF6C29D105D832AD598427854E1D93CF4", "5750B87DBF244781F9A5E581C4A809976FE2AB5180362F21F4A97676375002BF" },
     [4263658] = new[] { "ECB45B8CEA8E7C37ED7BA8AA32CA6BB5D65E0207511C1F4D80E214F74BA6C178", "2C2A55F52E68CFA1C5D992E9C530B7EA9C70828BC41F993EC9F3A4383CA971DD",
-        "2EF4ECD5632F2AE6910C1F32372BE5310445146CBB1473E3C3D009CCBC9516C8", "E5D6D4AB94EF8D4A0D6441ADA245D67A879858B2AC02331533B4CAD3296464E0",
-        "2F7D8009915F4E4F16C66F2BD0F66EC4C99C4167D74B077B7401EC18EFD82BCF", "7AF5A2DE41DA59807E7B890F2415F32CA8974C3788FE1EA0CE442F0F1AA74742" },
+        "9CC6E8243AB007ECDCF630F5FBA160A5D131F65406397E0519C5985E0CE7287A", "9B9203B62EEFA2A599818E08DFC9AF7F86634B00755313DAA615E0DCF3129C01",
+        "7CAF8AC51D051FED7641E107955633F77DA72D0BE8ECE24ACC109B49416DB049", "E3027DD21FEE8F701228A9A05140722A87C5CF818B428F76F9FBBBE0EFADBE6A" },
 };
 var hashCache = new Dictionary<string, string>();
 byte[] FindBaseline(string ext, string sha)
@@ -240,6 +240,61 @@ foreach (string kind in new[] { "stock", "camera" })
                 Equal(Convert.ToHexString(SHA256.HashData(expectedBase)), Convert.ToHexString(SHA256.HashData(restored)), flavor + " byte-exact restore " + location);
             }
         Console.WriteLine(flavor + " full-size twin-resource install/restore passed");
+    }
+    finally { Directory.Delete(candidate, recursive: true); }
+}
+
+// 0.7.0 feature variants: explicit selection installs the named combination on top of the
+// same clean baseline; round-trip, pinned output, and byte-exact restore must hold for all.
+var featureVariants = new (string Name, string[] Pins)[]
+{
+    ("stock-4263658-speedstam", new[] { "2EF4ECD5632F2AE6910C1F32372BE5310445146CBB1473E3C3D009CCBC9516C8", "E5D6D4AB94EF8D4A0D6441ADA245D67A879858B2AC02331533B4CAD3296464E0" }),
+    ("stock-4263658-skillspam", new[] { "95E20C436526E90CBEE2FDA9FC5B9BD991094CD951D99AA0AF02FF13B797B054", "BB7B30CA770FB1AA3B1B4AEA911BC43EA737E95ACEC7B224D4EEF4CFE3444323" }),
+    ("stock-4263658-full", new[] { "7EEC73ADEA532386FAB83F10010D14F632AB49219C59E04EBC2B9B7178DD0042", "CEC6A4393FCD5AF256074C54558E15CBCF653F817D884913899B870F1D35082E" }),
+    ("camera-4263658-speedstam", new[] { "2F7D8009915F4E4F16C66F2BD0F66EC4C99C4167D74B077B7401EC18EFD82BCF", "7AF5A2DE41DA59807E7B890F2415F32CA8974C3788FE1EA0CE442F0F1AA74742" }),
+    ("camera-4263658-skillspam", new[] { "2711B35F45491FFFD8AC6C7AF30B8A2813A71237D3A0CB484E962C99CAA54F5E", "319D44DDAC774002ED0D8B355E1372AEE3A8DABE030781D4A3D036B3FA770319" }),
+    ("camera-4263658-full", new[] { "8B51876D480D0A7CDF27B44EE4C481D84C13E05FD87D521CDDCFDABD785C60BC", "447203B74B078DB3E017226C50E08865B02D1AEB08C41143240D07B28F1EA1B2" }),
+};
+foreach (var (name, pins) in featureVariants)
+{
+    bool camera = name.StartsWith("camera");
+    var variant = variants.Single(v => v.Name == name);
+    var candidate = Path.Combine(scratch, "aniimo-feature-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        Directory.CreateDirectory(candidate);
+        File.WriteAllBytes(Path.Combine(candidate, "Aniimo.exe"), []);
+        foreach (var (ext, slot) in new[] { ("xdf", 0), ("xdt", 1) })
+        {
+            byte[] baseline = FindBaseline(ext, builds[4263658][slot]);
+            if (camera)
+                baseline = PatchCodec.Apply(baseline, File.ReadAllBytes(Path.Combine(game, "modding/modcode/AniimoClientTweaks/tests/InstallerPort.Tests/fixtures", "camera-axis-4263658." + ext + ".apd")));
+            byte[] patchBytes = ext == "xdf" ? variant.Archive : variant.Index;
+            byte[] result = PatchCodec.Apply(baseline, patchBytes);
+            Equal(baseline.Length, result.Length, name + " size preserved");
+            Equal(Convert.ToHexString(SHA256.HashData(baseline)), Convert.ToHexString(SHA256.HashData(PatchCodec.Apply(result, patchBytes, true))), name + " patch round-trip");
+            Equal(pins[slot], Convert.ToHexString(SHA256.HashData(result)), name + " expected output");
+            foreach (string location in new[] { "Aniimo_Data/StreamingAssets/cvs/res/lua", "Aniimo_Data/cvs/res/lua" })
+            {
+                string dest = Path.Combine(candidate, location, "LuaScripts." + ext);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                File.WriteAllBytes(dest, baseline);
+            }
+        }
+        var service = new InstallerService(candidate, variants);
+        Equal("compatible", service.Check().State, name + " detected");
+        Equal(name, service.Install(name).Variant!, name + " installed variant");
+        Equal("installed", service.Check().State, name + " installed state");
+        Equal("compatible", service.Uninstall().State, name + " restored");
+        foreach (var (ext, slot) in new[] { ("xdf", 0), ("xdt", 1) })
+        {
+            byte[] restored = File.ReadAllBytes(Path.Combine(candidate, "Aniimo_Data/cvs/res/lua/LuaScripts." + ext));
+            byte[] expectedBase = camera
+                ? PatchCodec.Apply(FindBaseline(ext, builds[4263658][slot]), File.ReadAllBytes(Path.Combine(game, "modding/modcode/AniimoClientTweaks/tests/InstallerPort.Tests/fixtures", "camera-axis-4263658." + ext + ".apd")))
+                : FindBaseline(ext, builds[4263658][slot]);
+            Equal(Convert.ToHexString(SHA256.HashData(expectedBase)), Convert.ToHexString(SHA256.HashData(restored)), name + " byte-exact restore");
+        }
+        Console.WriteLine(name + " feature variant install/restore passed");
     }
     finally { Directory.Delete(candidate, recursive: true); }
 }
